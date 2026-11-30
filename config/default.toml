@@ -1,6 +1,10 @@
-source_dir = "/Users/danilpotapov/TG_BOT"
-backup_dir = "./backups"
-enabled = true
+# пути считаются от папки с этим файлом
+source_dir = "../examples/source"
+backup_dir = "../backups"
+tokens_file = "tokens.json"
+
+# пустое значение означает корень диска, другая папка должна уже существовать
+remote_dir = ""
 
 [oauth]
 client_id = ""
