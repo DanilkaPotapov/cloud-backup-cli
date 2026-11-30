@@ -1,0 +1,6 @@
+/target/
+/backups/
+/config/tokens.json
+/config/local.toml
+/config/tokens.json.tmp
+.DS_Store

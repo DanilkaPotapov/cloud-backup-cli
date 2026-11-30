@@ -3,168 +3,155 @@ mod config;
 mod oauth;
 mod uploader;
 
-use crate::config::Settings;
 use clap::{Parser, Subcommand};
+use config::Settings;
+use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
-use std::thread;
-use std::time::Duration;
-
-use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(version, about = "cloud_backup — zip + upload to Yandex.Disk")]
+#[command(version, about = "Архивирование папки и загрузка на Яндекс Диск")]
 struct Cli {
+    #[arg(short, long, global = true, default_value = "config/default.toml")]
+    config: PathBuf,
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// получить и сохранить OAuth-токен
     Auth,
-    Run,
+    /// создать ZIP-архив и загрузить его на Диск
+    Run {
+        /// только создать архив, без авторизации и загрузки
+        #[arg(long)]
+        local: bool,
+    },
+    /// показать последние локальные архивы
     Status,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-struct Tokens {
-    access_token: String,
-    refresh_token: Option<String>,
-    expires_in: Option<i64>,
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("ошибка: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
-fn tokens_path() -> PathBuf {
-    PathBuf::from("config/tokens.json")
+fn run() -> Result<(), Box<dyn Error>> {
+    let cli = Cli::parse();
+    let settings = Settings::load(&cli.config)?;
+    match cli.command {
+        Commands::Auth => authorize(&settings),
+        Commands::Run { local } => make_backup(&settings, local),
+        Commands::Status => show_backups(&settings.backup_dir),
+    }
 }
 
-fn save_tokens(tokens: &Tokens) -> Result<(), Box<dyn std::error::Error>> {
-    let p = tokens_path();
-    fs::create_dir_all(p.parent().unwrap())?;
-    let s = serde_json::to_string_pretty(tokens)?;
-    fs::write(p, s)?;
+fn authorize(settings: &Settings) -> Result<(), Box<dyn Error>> {
+    let client_id =
+        std::env::var("YANDEX_CLIENT_ID").unwrap_or_else(|_| settings.oauth.client_id.clone());
+    let client_secret = std::env::var("YANDEX_CLIENT_SECRET")
+        .unwrap_or_else(|_| settings.oauth.client_secret.clone());
+    if client_id.trim().is_empty() || client_secret.trim().is_empty() {
+        return Err("для auth нужны YANDEX_CLIENT_ID и YANDEX_CLIENT_SECRET. Для готового токена используй YANDEX_DISK_TOKEN, для локальной проверки — run --local".into());
+    }
+    let redirect = &settings.oauth.redirect_uri;
+    println!("открой ссылку и разреши доступ:");
+    println!("{}", oauth::build_authorize_url(&client_id, redirect)?);
+    print!("введи полученный код: ");
+    io::stdout().flush()?;
+    let mut code = String::new();
+    io::stdin().read_line(&mut code)?;
+    if code.trim().is_empty() {
+        return Err("код авторизации пустой".into());
+    }
+    let client = uploader::create_client()?;
+    let tokens =
+        oauth::exchange_code_for_token(&client, &client_id, &client_secret, code.trim(), redirect)?;
+    oauth::save_tokens(&settings.tokens_file, &tokens)?;
+    println!("токен сохранён: {}", settings.tokens_file.display());
     Ok(())
 }
 
-fn load_tokens() -> Option<Tokens> {
-    let p = tokens_path();
-    let data = fs::read_to_string(p).ok()?;
-    serde_json::from_str(&data).ok()
+fn make_backup(settings: &Settings, local: bool) -> Result<(), Box<dyn Error>> {
+    let token = if local {
+        None
+    } else {
+        let token = match std::env::var("YANDEX_DISK_TOKEN") {
+            Ok(value) if !value.trim().is_empty() => value,
+            Ok(_) => return Err("YANDEX_DISK_TOKEN задан, но его значение пустое".into()),
+            Err(std::env::VarError::NotPresent) => oauth::load_token(&settings.tokens_file)?,
+            Err(error) => return Err(error.into()),
+        };
+        Some(token)
+    };
+
+    println!("исходная папка: {}", settings.source_dir.display());
+    let archive = backup::create_backup_archive(&settings.source_dir, &settings.backup_dir)?;
+    println!("архив создан: {}", archive.display());
+    println!("размер: {} байт", fs::metadata(&archive)?.len());
+    if let Some(token) = token {
+        let file_name = archive
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("не удалось прочитать имя архива")?;
+        let remote_dir = settings.remote_dir.trim_end_matches('/');
+        let remote_path = if remote_dir.is_empty() {
+            file_name.to_string()
+        } else {
+            format!("{remote_dir}/{file_name}")
+        };
+        println!("загрузка на Диск: {remote_path}");
+        let status = uploader::upload_file_to_yandex(
+            &uploader::create_client()?,
+            &token,
+            &archive,
+            &remote_path,
+        )?;
+        match status {
+            uploader::UploadStatus::Uploaded => println!("загрузка завершена"),
+            uploader::UploadStatus::Processing => {
+                println!("файл принят, Диск ещё обрабатывает загрузку");
+            }
+        }
+    } else {
+        println!("локальный режим, загрузка не выполнялась");
+    }
+    Ok(())
 }
 
-fn main() {
-    let cli = Cli::parse();
-    let settings = Settings::new().expect("Failed to read config/default.toml");
-
-    match cli.command {
-        Commands::Auth => {
-            println!("=== OAuth authorization ===");
-            let client_id = settings.oauth.client_id;
-            let client_secret = settings.oauth.client_secret;
-            let redirect = settings.oauth.redirect_uri;
-
-            let url = oauth::build_authorize_url(&client_id, &redirect);
-            println!(
-                "Open this URL in your browser and authorize the application:\n\n{}\n",
-                url
-            );
-            println!("After authorization you'll see a code (verification code). Paste it here:");
-
-            print!("Code: ");
-            io::stdout().flush().unwrap();
-            let mut code = String::new();
-            io::stdin().read_line(&mut code).unwrap();
-            let code = code.trim();
-
-            match oauth::exchange_code_for_token(&client_id, &client_secret, code, &redirect) {
-                Ok(tr) => {
-                    println!("Access token received. Saving to config/tokens.json");
-                    let tokens = Tokens {
-                        access_token: tr.access_token,
-                        refresh_token: tr.refresh_token,
-                        expires_in: tr.expires_in,
-                    };
-                    if let Err(e) = save_tokens(&tokens) {
-                        eprintln!("Failed to save tokens: {}", e);
-                    } else {
-                        println!("Saved.");
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Failed to exchange code for token: {}", e);
-                }
-            }
+fn show_backups(dir: &Path) -> Result<(), Box<dyn Error>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            println!("архивов пока нет");
+            return Ok(());
         }
-
-        Commands::Run => {
-            let tokens = match load_tokens() {
-                Some(t) => t,
-                None => {
-                    eprintln!("No tokens found. Run `cloud_backup auth` first.");
-                    return;
-                }
-            };
-
-            println!("Creating archive from: {}", settings.source_dir);
-            match backup::create_backup_archive(&settings.source_dir, settings.backup_dir.clone()) {
-                Ok(archive_path_str) => {
-                    println!("Archive created: {}", archive_path_str);
-
-                    let file_name = PathBuf::from(&archive_path_str)
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .to_string();
-
-                    // было:
-                    // let remote_path = format!("backups/{}", file_name);
-
-                    // стало:
-                    let remote_path = file_name.clone();
-
-                    let access_token = tokens.access_token.clone();
-                    let archive_path = PathBuf::from(archive_path_str.clone());
-
-                    println!("Uploading {} -> {}", archive_path.display(), remote_path);
-
-                    // синхронная загрузка, ждем окончания
-                    match uploader::upload_file_to_yandex(
-                        &access_token,
-                        &archive_path,
-                        &remote_path,
-                    ) {
-                        Ok(()) => println!("Upload finished: {}", archive_path.display()),
-                        Err(e) => eprintln!("Upload error: {}", e),
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Failed to create archive: {}", e);
-                }
-            }
-        }
-
-        Commands::Status => {
-            let dir = settings.backup_dir.unwrap_or("./backups".to_string());
-            println!("Backups in {}", dir);
-
-            match std::fs::read_dir(&dir) {
-                Ok(entries) => {
-                    let mut items: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-                    items.sort_by_key(|e| {
-                        e.metadata()
-                            .and_then(|m| m.modified())
-                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-                    });
-                    items.reverse();
-
-                    for (i, entry) in items.iter().take(20).enumerate() {
-                        let p = entry.path();
-                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        println!("{}: {} ({} bytes)", i + 1, p.display(), size);
-                    }
-                }
-                Err(e) => eprintln!("Error reading backup_dir: {}", e),
-            }
+        Err(error) => return Err(error.into()),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file()
+            && path.extension().and_then(|value| value.to_str()) == Some("zip")
+        {
+            files.push((entry.metadata()?.modified()?, path, entry.metadata()?.len()));
         }
     }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    if files.is_empty() {
+        println!("архивов пока нет");
+    }
+    for (_, path, size) in files.into_iter().take(20) {
+        println!("{} — {} байт", path.display(), size);
+    }
+    Ok(())
 }
